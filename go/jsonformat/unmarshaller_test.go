@@ -2396,6 +2396,36 @@ func TestUnmarshalWithErrorReporter_Errors(t *testing.T) {
 	}
 }
 
+func TestUnmarshalWithErrorReporter_ArrayLengthMismatch(t *testing.T) {
+	jsonIn := []byte(`{
+		"resourceType": "Patient",
+		"name": [{
+			"given": ["Pat"],
+			"_given": [{"id": "1"}, {"id": "2"}]
+		}]
+	}`)
+	for _, ver := range allVers {
+		t.Run(ver.String(), func(t *testing.T) {
+			u := setupUnmarshaller(t, ver)
+			oer := errorreporter.NewOperationErrorReporter(ver)
+			gotRes, err := u.UnmarshalWithErrorReporter(jsonIn, oer)
+			if err != nil {
+				t.Fatalf("UnmarshalWithErrorReporter failed: %v", err)
+			}
+			if gotRes == nil {
+				t.Fatal("UnmarshalWithErrorReporter returned nil resource")
+			}
+			// Due to nondeterministic map iteration order, either _given or given
+			// may trigger the mismatch first. Verify that at least one issue
+			// containing "array length mismatch" was reported.
+			outcomeStr := fmt.Sprintf("%v", oer.Outcome)
+			if !strings.Contains(outcomeStr, "array length mismatch") {
+				t.Errorf("expected outcome to contain 'array length mismatch', got: %v", outcomeStr)
+			}
+		})
+	}
+}
+
 func TestUnmarshal_ErrorsFromFile(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -3493,7 +3523,7 @@ func TestParsePrimitiveType(t *testing.T) {
 					u := setupUnmarshaller(t, w.ver)
 					value := make([]byte, len(test.value))
 					copy(value, test.value)
-					got, err := u.parsePrimitiveType("value", w.r.ProtoReflect(), value)
+					got, err := u.parsePrimitiveType("value", w.r.ProtoReflect(), value, nil)
 					if err != nil {
 						t.Fatalf("parse primitive type: %v", jsonpbhelper.PrintUnmarshalError(err, -1))
 					}
@@ -3543,7 +3573,7 @@ func TestParseURIs(t *testing.T) {
 					r := proto.Clone(i.r)
 					rpb := r.ProtoReflect()
 					rpb.Set(rpb.Descriptor().Fields().ByName("value"), protoreflect.ValueOfString(test))
-					got, err := u.parsePrimitiveType("value", rpb, json.RawMessage(strconv.Quote(test)))
+					got, err := u.parsePrimitiveType("value", rpb, json.RawMessage(strconv.Quote(test)), nil)
 					if err != nil {
 						t.Fatalf("parse Uri, got err %v, want <nil>", err)
 					}
@@ -3854,7 +3884,7 @@ func TestParsePrimitiveType_Errors(t *testing.T) {
 			for _, msg := range test.msgs {
 				t.Run(msg.ver.String(), func(t *testing.T) {
 					u := setupUnmarshaller(t, msg.ver)
-					_, err := u.parsePrimitiveType("value", msg.r.ProtoReflect(), test.value)
+					_, err := u.parsePrimitiveType("value", msg.r.ProtoReflect(), test.value, nil)
 					if err == nil {
 						t.Errorf("parsePrimitiveType() %v succeeded, expect error", test.name)
 					}
