@@ -93,10 +93,26 @@ func newUnmarshaller(tz string, ver fhirversion.Version, enableExtendedValidatio
 // version of the proto is determined by the version the Unmarshaller was
 // created with.
 func (u *Unmarshaller) Unmarshal(in []byte, opts ...fhirvalidate.ValidationOption) (proto.Message, error) {
+	var decoded map[string]json.RawMessage
+	if err := jsp.Unmarshal(in, &decoded); err != nil {
+		return nil, &jsonpbhelper.UnmarshalError{
+			Details:     "invalid JSON",
+			Diagnostics: err.Error(),
+			Cause:       err,
+		}
+	}
+	// Pass nil for error reporter to preserve hard-error behavior during parsing.
+	res, err := u.parseContainedResource("", decoded, nil)
+	if err != nil {
+		return res, err
+	}
 	var umErrList jsonpbhelper.UnmarshalErrorList
 	er := errorreporter.NewBasicErrorReporter()
-	res, err := u.UnmarshalWithErrorReporter(in, er, opts...)
-	if err != nil {
+	if u.enableExtendedValidation {
+		if err := fhirvalidate.ValidateWithErrorReporter(res, er); err != nil {
+			return res, err
+		}
+	} else if err := fhirvalidate.ValidatePrimitivesWithErrorReporter(res, er); err != nil {
 		return res, err
 	}
 	for _, error := range er.Errors {
@@ -152,7 +168,6 @@ func readFullResource(in io.Reader) (map[string]json.RawMessage, error) {
 // The FHIR version of the proto is determined by the version the Unmarshaller was
 // created with.
 func (u *Unmarshaller) UnmarshalFromReaderWithErrorReporter(in io.Reader, er errorreporter.ErrorReporter) (proto.Message, error) {
-	// TODO(b/244184211): report parseContainedResource error with error reporter
 	// Decode the JSON object into a map.
 	decoded, err := readFullResource(in)
 	if err != nil {
@@ -166,7 +181,7 @@ func (u *Unmarshaller) UnmarshalFromReaderWithErrorReporter(in io.Reader, er err
 }
 
 func (u *Unmarshaller) unmarshalJSONObject(decoded map[string]json.RawMessage, er errorreporter.ErrorReporter, opts ...fhirvalidate.ValidationOption) (proto.Message, error) {
-	res, err := u.parseContainedResource("", decoded)
+	res, err := u.parseContainedResource("", decoded, er)
 	if err != nil {
 		return res, err
 	}
@@ -214,7 +229,7 @@ func lastFieldInPath(jsonPath string) string {
 	return strings.Split(s, "[")[0]
 }
 
-func (u *Unmarshaller) parseContainedResource(jsonPath string, decmap map[string]json.RawMessage) (proto.Message, error) {
+func (u *Unmarshaller) parseContainedResource(jsonPath string, decmap map[string]json.RawMessage, er errorreporter.ErrorReporter) (proto.Message, error) {
 	var errors jsonpbhelper.UnmarshalErrorList
 	// Determine the type of the resource.
 	rt, ok := decmap[jsonpbhelper.ResourceTypeField]
@@ -251,7 +266,7 @@ func (u *Unmarshaller) parseContainedResource(jsonPath string, decmap map[string
 	for i := 0; i < oneofDesc.Fields().Len(); i++ {
 		f := oneofDesc.Fields().Get(i)
 		if f.Message() != nil && string(f.Message().Name()) == rtstr {
-			if err := u.mergeMessage(jsonPath, decmap, rcr.Mutable(f).Message()); err != nil {
+			if err := u.mergeMessage(jsonPath, decmap, rcr.Mutable(f).Message(), er); err != nil {
 				if err := jsonpbhelper.AppendUnmarshalError(&errors, err); err != nil {
 					return nil, err
 				}
@@ -269,7 +284,7 @@ func (u *Unmarshaller) parseContainedResource(jsonPath string, decmap map[string
 	})
 }
 
-func (u *Unmarshaller) mergeRawMessage(jsonPath string, rm json.RawMessage, pb protoreflect.Message) error {
+func (u *Unmarshaller) mergeRawMessage(jsonPath string, rm json.RawMessage, pb protoreflect.Message, er errorreporter.ErrorReporter) error {
 	var decmap map[string]json.RawMessage
 	if err := jsp.Unmarshal(rm, &decmap); err != nil {
 		return &jsonpbhelper.UnmarshalError{
@@ -278,10 +293,10 @@ func (u *Unmarshaller) mergeRawMessage(jsonPath string, rm json.RawMessage, pb p
 			Diagnostics: fmt.Sprintf("%.50s", rm),
 		}
 	}
-	return u.mergeMessage(jsonPath, decmap, pb)
+	return u.mergeMessage(jsonPath, decmap, pb, er)
 }
 
-func (u *Unmarshaller) mergeMessage(jsonPath string, decmap map[string]json.RawMessage, pb protoreflect.Message) error {
+func (u *Unmarshaller) mergeMessage(jsonPath string, decmap map[string]json.RawMessage, pb protoreflect.Message, er errorreporter.ErrorReporter) error {
 	if err := u.checkCurrentDepth(jsonPath); err != nil {
 		return err
 	}
@@ -291,7 +306,7 @@ func (u *Unmarshaller) mergeMessage(jsonPath string, decmap map[string]json.RawM
 	pbdesc := pb.Descriptor()
 	if pbdesc.Name() == containedResourceProtoName(u.cfg) {
 		// Special handling of ContainedResource.
-		cr, err := u.parseContainedResource(jsonPath, decmap)
+		cr, err := u.parseContainedResource(jsonPath, decmap, er)
 		if err != nil {
 			return err
 		}
@@ -300,7 +315,7 @@ func (u *Unmarshaller) mergeMessage(jsonPath string, decmap map[string]json.RawM
 	}
 	if pbdesc.Name() == protoName(&anypb.Any{}) && lastFieldInPath(jsonPath) == jsonpbhelper.ContainedField {
 		// Special handling of inlined resources, with 'contained' JSON field name and Any proto type.
-		cr, err := u.parseContainedResource(jsonPath, decmap)
+		cr, err := u.parseContainedResource(jsonPath, decmap, er)
 		if err != nil {
 			return err
 		}
@@ -337,13 +352,13 @@ func (u *Unmarshaller) mergeMessage(jsonPath string, decmap map[string]json.RawM
 			continue
 		}
 		if jsonpbhelper.IsChoice(f.Message()) {
-			if err := u.mergeChoiceField(jsonPath, f, normalizedFieldName, v, pb); err != nil {
+			if err := u.mergeChoiceField(jsonPath, f, normalizedFieldName, v, pb, er); err != nil {
 				if err := jsonpbhelper.AppendUnmarshalError(&errors, err); err != nil {
 					return err
 				}
 				continue
 			}
-		} else if err := u.mergeField(jsonpbhelper.AddFieldToPath(jsonPath, k), f, v, pb); err != nil {
+		} else if err := u.mergeField(jsonpbhelper.AddFieldToPath(jsonPath, k), f, v, pb, er); err != nil {
 			if err := jsonpbhelper.AppendUnmarshalError(&errors, err); err != nil {
 				return err
 			}
@@ -364,7 +379,7 @@ func lowerFirst(s string) string {
 	return strings.ToLower(s[0:1]) + s[1:]
 }
 
-func (u *Unmarshaller) mergeChoiceField(jsonPath string, f protoreflect.FieldDescriptor, k string, v json.RawMessage, pb protoreflect.Message) error {
+func (u *Unmarshaller) mergeChoiceField(jsonPath string, f protoreflect.FieldDescriptor, k string, v json.RawMessage, pb protoreflect.Message, er errorreporter.ErrorReporter) error {
 	fieldMap := jsonpbhelper.FieldMap(f.Message())
 
 	var choiceFieldName string
@@ -395,10 +410,10 @@ func (u *Unmarshaller) mergeChoiceField(jsonPath string, f protoreflect.FieldDes
 		}
 	}
 
-	return u.mergeField(jsonpbhelper.AddFieldToPath(jsonPath, k), choiceField, v, pb.Mutable(f).Message())
+	return u.mergeField(jsonpbhelper.AddFieldToPath(jsonPath, k), choiceField, v, pb.Mutable(f).Message(), er)
 }
 
-func (u *Unmarshaller) mergeField(jsonPath string, f protoreflect.FieldDescriptor, v json.RawMessage, pb protoreflect.Message) error {
+func (u *Unmarshaller) mergeField(jsonPath string, f protoreflect.FieldDescriptor, v json.RawMessage, pb protoreflect.Message, er errorreporter.ErrorReporter) error {
 	if err := u.checkCurrentDepth(jsonPath); err != nil {
 		return err
 	}
@@ -411,7 +426,7 @@ func (u *Unmarshaller) mergeField(jsonPath string, f protoreflect.FieldDescripto
 					Details: "invalid extension field",
 				}
 			}
-			p, err := u.parsePrimitiveType(jsonPath, pb.Get(f).Message(), v)
+			p, err := u.parsePrimitiveType(jsonPath, pb.Get(f).Message(), v, er)
 			if err != nil {
 				return err
 			}
@@ -425,7 +440,7 @@ func (u *Unmarshaller) mergeField(jsonPath string, f protoreflect.FieldDescripto
 				Details: "invalid field",
 			}
 		}
-		if err := u.mergeSingleField(jsonPath, f, v, pb.Mutable(f).Message()); err != nil {
+		if err := u.mergeSingleField(jsonPath, f, v, pb.Mutable(f).Message(), er); err != nil {
 			return err
 		}
 	case protoreflect.Repeated:
@@ -436,7 +451,7 @@ func (u *Unmarshaller) mergeField(jsonPath string, f protoreflect.FieldDescripto
 				Details: "expected array",
 			}
 		}
-		if err := u.mergeRepeatedField(jsonPath, f, rms, pb); err != nil {
+		if err := u.mergeRepeatedField(jsonPath, f, rms, pb, er); err != nil {
 			return err
 		}
 	default:
@@ -445,13 +460,25 @@ func (u *Unmarshaller) mergeField(jsonPath string, f protoreflect.FieldDescripto
 	return nil
 }
 
-func (u *Unmarshaller) mergeRepeatedField(jsonPath string, fd protoreflect.FieldDescriptor, sourceElems []json.RawMessage, targetMsg protoreflect.Message) error {
+func (u *Unmarshaller) mergeRepeatedField(jsonPath string, fd protoreflect.FieldDescriptor, sourceElems []json.RawMessage, targetMsg protoreflect.Message, er errorreporter.ErrorReporter) error {
 	targetList := targetMsg.Mutable(fd).List()
 	if !(targetList.Len() == 0 || targetList.Len() == len(sourceElems)) {
-		return &jsonpbhelper.UnmarshalError{
+		mismatchErr := &jsonpbhelper.UnmarshalError{
 			Path:    jsonPath,
 			Details: fmt.Sprintf("array length mismatch, expected %d, found %d", targetList.Len(), len(sourceElems)),
 		}
+		if er == nil {
+			return mismatchErr
+		}
+		if err := er.ReportValidationError(jsonPath, mismatchErr); err != nil {
+			return err
+		}
+		// Suppressed — truncate to avoid index-out-of-bounds.
+		n := targetList.Len()
+		if len(sourceElems) < n {
+			n = len(sourceElems)
+		}
+		sourceElems = sourceElems[:n]
 	}
 
 	var errors jsonpbhelper.UnmarshalErrorList
@@ -463,7 +490,7 @@ func (u *Unmarshaller) mergeRepeatedField(jsonPath string, fd protoreflect.Field
 		} else {
 			targetElem = targetList.Get(i).Message()
 		}
-		if err := u.mergeSingleField(jsonpbhelper.AddIndexToPath(jsonPath, i), fd, sourceElem, targetElem); err != nil {
+		if err := u.mergeSingleField(jsonpbhelper.AddIndexToPath(jsonPath, i), fd, sourceElem, targetElem, er); err != nil {
 			if err := jsonpbhelper.AppendUnmarshalError(&errors, err); err != nil {
 				return err
 			}
@@ -476,24 +503,24 @@ func (u *Unmarshaller) mergeRepeatedField(jsonPath string, fd protoreflect.Field
 	return nil
 }
 
-func (u *Unmarshaller) mergeSingleField(jsonPath string, f protoreflect.FieldDescriptor, rm json.RawMessage, pb protoreflect.Message) error {
+func (u *Unmarshaller) mergeSingleField(jsonPath string, f protoreflect.FieldDescriptor, rm json.RawMessage, pb protoreflect.Message, er errorreporter.ErrorReporter) error {
 	d := f.Message()
 	if jsonpbhelper.IsPrimitiveType(d) {
-		p, err := u.parsePrimitiveType(jsonPath, pb, rm)
+		p, err := u.parsePrimitiveType(jsonPath, pb, rm, er)
 		if err != nil {
 			return err
 		}
 		return u.mergePrimitiveType(pb.Interface(), p)
 	}
 	if !proto.HasExtension(d.Options(), apb.E_FhirReferenceType) {
-		return u.mergeRawMessage(jsonPath, rm, pb)
+		return u.mergeRawMessage(jsonPath, rm, pb, er)
 	}
 
-	return u.mergeReference(jsonPath, rm, pb)
+	return u.mergeReference(jsonPath, rm, pb, er)
 }
 
-func (u *Unmarshaller) mergeReference(jsonPath string, rm json.RawMessage, pb protoreflect.Message) error {
-	if err := u.mergeRawMessage(jsonPath, rm, pb); err != nil {
+func (u *Unmarshaller) mergeReference(jsonPath string, rm json.RawMessage, pb protoreflect.Message, er errorreporter.ErrorReporter) error {
+	if err := u.mergeRawMessage(jsonPath, rm, pb, er); err != nil {
 		return err
 	}
 	if err := NormalizeReference(pb.Interface()); err != nil {
@@ -556,7 +583,7 @@ func mergePrimitive(dst, src proto.Message) error {
 	return nil
 }
 
-func (u *Unmarshaller) parsePrimitiveType(jsonPath string, in protoreflect.Message, rm json.RawMessage) (proto.Message, error) {
+func (u *Unmarshaller) parsePrimitiveType(jsonPath string, in protoreflect.Message, rm json.RawMessage, er errorreporter.ErrorReporter) (proto.Message, error) {
 	// jsoniter doesn't remove the whitespace between an object property and its
 	// value when unmarshaling into a RawMessage. As a result, in {"foo":     "bar"},
 	// rm will contain "    \"bar\"". Trimming does not change the value itself.
@@ -565,7 +592,7 @@ func (u *Unmarshaller) parsePrimitiveType(jsonPath string, in protoreflect.Messa
 		// The raw message is a JsonObject, this is a special case for primitive type extensions.
 		// Create an empty instance of the same type as input proto.
 		pb := in.New()
-		if err := u.mergeRawMessage(jsonPath, rm, pb); err != nil {
+		if err := u.mergeRawMessage(jsonPath, rm, pb, er); err != nil {
 			return nil, err
 		}
 		extListInPb, err := accessor.GetList(pb, "extension")
